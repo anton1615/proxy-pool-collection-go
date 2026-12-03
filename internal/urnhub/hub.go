@@ -161,7 +161,14 @@ func PageCountry(ctx context.Context, cfg *Config, db *store.DB, jwts *JwtPool, 
 	}
 	if len(rows) > 0 {
 		err := db.Do(func(conn *sql.DB) error {
-			stmt, err := conn.Prepare(upsertSQL)
+			// One transaction per country, like Python's executemany + commit:
+			// a commit per row rewrote ~8.5 KB of WAL for every provider.
+			tx, err := conn.Begin()
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			stmt, err := tx.Prepare(upsertSQL)
 			if err != nil {
 				return err
 			}
@@ -172,7 +179,7 @@ func PageCountry(ctx context.Context, cfg *Config, db *store.DB, jwts *JwtPool, 
 					return err
 				}
 			}
-			return nil
+			return tx.Commit()
 		})
 		if err != nil {
 			return n, err
