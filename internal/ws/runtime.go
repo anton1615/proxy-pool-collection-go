@@ -1,0 +1,396 @@
+package ws
+
+import (
+	"fmt"
+	"strconv"
+	"time"
+)
+
+func (s *Server) accountsByLabel() map[string]Account {
+	out := map[string]Account{}
+	for _, a := range loadAccounts(s.opt.AccDir) {
+		out[labelOf(a)] = a
+	}
+	return out
+}
+
+// provision warms a new tunnel in slot and flips the relay to it, then retires
+// the previous tunnel after its connections drain.
+func (s *Server) provision(uid string, meta *NodeMeta, node Node, batch []string, slot int) (*NodeMeta, string) {
+	s.mu.Lock()
+	used := s.inUseLabelsLocked()
+	s.mu.Unlock()
+	accounts := s.accountsByLabel()
+	keep := make([]string, 0, len(batch))
+	for _, label := range batch {
+		if _, ok := accounts[label]; ok {
+			keep = append(keep, label)
+		}
+	}
+	for _, label := range keep {
+		acct := accounts[label]
+		if used[label] > 0 {
+			continue
+		}
+		tun := s.startTunnel(slot, node.IP, acct)
+		if tun.Up() {
+			s.mu.Lock()
+			m := s.st.Nodes[uid]
+			if m == nil {
+				s.mu.Unlock()
+				tun.Stop()
+				return nil, "no such node"
+			}
+			n := s.nodes[uid]
+			if n == nil {
+				relay, err := startRelay(s.opt.BindHost, m.PublicPort)
+				if err != nil {
+					s.mu.Unlock()
+					tun.Stop()
+					return nil, "front bind: " + err.Error()
+				}
+				n = &runtimeNode{relay: relay}
+				s.nodes[uid] = n
+			}
+			relay := n.relay
+			relay.SetTarget(tun.InnerPort)
+			old := n.cur
+			n.cur = tun
+			m.Slots[strconv.Itoa(slot)] = SlotMeta{Slot: slot, Cred: tun.Label,
+				Dev: tun.Dev, InnerPort: tun.InnerPort, NodeIP: node.IP}
+			m.Cred, m.NodeIP = tun.Label, node.IP
+			m.Node, m.Country = node.Hostname, node.Country
+			m.Batch = keep
+			s.saveLocked()
+			if old != nil && old != tun && old.Slot != slot {
+				n.draining = append(n.draining, old)
+				go s.retireTunnel(uid, old, old.Slot)
+			}
+			s.mu.Unlock()
+			return m, ""
+		}
+		errText := tun.Err()
+		if errText == "AUTH_FAILED" {
+			s.mu.Lock()
+			bad := true
+			s.markLocked(tun.Label, &bad, nil, "AUTH_FAILED")
+			s.mu.Unlock()
+			continue
+		}
+		return nil, errText
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.st.Nodes[uid]
+	if m != nil {
+		m.Cred = ""
+		m.Slots = map[string]SlotMeta{}
+		s.saveLocked()
+	}
+	return m, "no usable account in batch"
+}
+
+// retireTunnel waits for its own connections to drain, killing idle
+// keep-alives so the next request leaves through the new IP.
+func (s *Server) retireTunnel(uid string, tun *Tunnel, slot int) {
+	s.mu.Lock()
+	n := s.nodes[uid]
+	s.mu.Unlock()
+	deadline := time.Now().Add(300 * time.Second)
+	hard := deadline.Add(300 * time.Second)
+	lastKill := time.Time{}
+	for n != nil && n.relay != nil {
+		if n.relay.ActiveFor(tun.InnerPort) == 0 {
+			break
+		}
+		now := time.Now()
+		if now.Sub(lastKill) >= time.Second {
+			n.relay.KillIdle(tun.InnerPort, s.opt.KillReq, s.opt.KillResp)
+			lastKill = now
+		}
+		if now.After(hard) {
+			break
+		}
+		if now.After(deadline) {
+			deadline = now.Add(300 * time.Second)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	tun.Stop()
+	s.mu.Lock()
+	if m := s.st.Nodes[uid]; m != nil {
+		s.settleSlotLocked(m, strconv.Itoa(slot))
+	}
+	if n != nil {
+		for i, old := range n.draining {
+			if old == tun {
+				n.draining = append(n.draining[:i], n.draining[i+1:]...)
+				break
+			}
+		}
+	}
+	s.mu.Unlock()
+}
+
+// rotateAccount swaps to another account in the same batch on the same node.
+func (s *Server) rotateAccount(uid, reason string) (*NodeMeta, string) {
+	s.mu.Lock()
+	meta := s.st.Nodes[uid]
+	if meta == nil {
+		s.mu.Unlock()
+		return nil, "no such node"
+	}
+	bad := meta.Cred
+	used := s.inUseLabelsLocked()
+	var batch []string
+	for _, l := range meta.Batch {
+		if l != bad && s.acctAvailableLocked(l) && used[l] == 0 {
+			batch = append(batch, l)
+		}
+	}
+	if len(batch) == 0 {
+		s.refillBatchLocked(meta, maxInt(s.opt.APIPerNode, len(meta.Batch)+1))
+		for _, l := range meta.Batch {
+			if l != bad && s.acctAvailableLocked(l) && used[l] == 0 {
+				batch = append(batch, l)
+			}
+		}
+		if len(batch) == 0 {
+			exclude := map[string]bool{bad: true}
+			if a := s.pickAccountLocked(exclude); a != nil {
+				batch = []string{labelOf(*a)}
+				meta.Batch = append(meta.Batch, labelOf(*a))
+			}
+		}
+		if len(batch) == 0 {
+			meta.Cred = ""
+			s.saveLocked()
+			s.mu.Unlock()
+			return meta, "account pool exhausted"
+		}
+	}
+	node := Node{IP: meta.NodeIP, Hostname: meta.Node, Country: meta.Country}
+	slot := s.allocSlotLocked()
+	s.mu.Unlock()
+	return s.provision(uid, meta, node, batch, slot)
+}
+
+// switchNode warms a new slot then flips the relay, keeping the public port.
+func (s *Server) switchNode(uid string, node Node) (*NodeMeta, string) {
+	s.mu.Lock()
+	meta := s.st.Nodes[uid]
+	if meta == nil {
+		s.mu.Unlock()
+		return nil, "no such node"
+	}
+	if meta.Cred == "" || !s.acctAvailableLocked(meta.Cred) {
+		s.mu.Unlock()
+		if meta.Cred == "" {
+			return s.rotateAccount(uid, "no cred")
+		}
+		return s.rotateAccount(uid, "cred unavailable")
+	}
+	batch := []string{meta.Cred}
+	seen := map[string]bool{meta.Cred: true}
+	for _, l := range meta.Batch {
+		if l != "" && !seen[l] {
+			seen[l] = true
+			batch = append(batch, l)
+		}
+	}
+	slot := s.allocSlotLocked()
+	s.mu.Unlock()
+	return s.provision(uid, meta, node, batch, slot)
+}
+
+// ensureNode registers a public uid or restores it after a restart.
+func (s *Server) ensureNode(uid string, node *Node) (*NodeMeta, string) {
+	s.mu.Lock()
+	meta := s.st.Nodes[uid]
+	if meta != nil && !meta.Restore {
+		if s.nodes[uid] != nil {
+			s.mu.Unlock()
+			return meta, ""
+		}
+	}
+	if meta != nil && meta.Restore {
+		meta.Restore = false
+		if node == nil {
+			node = &Node{IP: meta.NodeIP, Hostname: meta.Node, Country: meta.Country}
+		}
+	}
+	if node == nil {
+		s.mu.Unlock()
+		return nil, "no free node available"
+	}
+	if meta == nil {
+		slot := s.allocSlotLocked()
+		meta = &NodeMeta{UID: uid, PrimarySlot: slot,
+			PublicPort: s.opt.FrontBase + slot, Slots: map[string]SlotMeta{},
+			CreatedAt: float64(time.Now().Unix())}
+		s.st.Nodes[uid] = meta
+		s.saveLocked()
+	}
+	slot := meta.PrimarySlot
+	s.refillBatchLocked(meta, s.opt.APIPerNode)
+	var batch []string
+	for _, l := range meta.Batch {
+		if s.acctAvailableLocked(l) {
+			batch = append(batch, l)
+		}
+	}
+	s.saveLocked()
+	if len(batch) == 0 {
+		// Python keeps the reserved uid/port and only fails the request; the
+		// next poll retries once accounts land.
+		s.saveLocked()
+		s.mu.Unlock()
+		return nil, "account pool empty (wait for register to push accounts)"
+	}
+	s.mu.Unlock()
+	m, err := s.provision(uid, meta, *node, batch, slot)
+	if err != "" {
+		s.mu.Lock()
+		delete(s.st.Nodes, uid)
+		s.saveLocked()
+		s.mu.Unlock()
+		return nil, err
+	}
+	return m, ""
+}
+
+func (s *Server) deleteNode(uid string) bool {
+	s.mu.Lock()
+	meta := s.st.Nodes[uid]
+	n := s.nodes[uid]
+	delete(s.st.Nodes, uid)
+	delete(s.nodes, uid)
+	s.saveLocked()
+	s.mu.Unlock()
+	var draining []*Tunnel
+	if n != nil {
+		draining = append(draining, n.draining...)
+	}
+	if n != nil {
+		if n.relay != nil {
+			n.relay.Close()
+		}
+		if n.cur != nil {
+			n.cur.Stop()
+		}
+		for _, old := range draining {
+			old.Stop()
+		}
+	}
+	if meta != nil {
+		s.mu.Lock()
+		for key := range meta.Slots {
+			s.settleSlotLocked(meta, key)
+		}
+		s.saveLocked()
+		s.mu.Unlock()
+	}
+	return n != nil || meta != nil
+}
+
+func (s *Server) rotateNodeFor(uid, country, key string) (*Node, *NodeMeta, string) {
+	node := s.rotateNode(country, key)
+	if node == nil {
+		return nil, nil, "no free node for that country"
+	}
+	meta, err := s.switchNode(uid, *node)
+	return node, meta, err
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// superviseLoop reconciles ingress, month rollover, dead tunnels and quotas.
+func (s *Server) superviseLoop() {
+	tick := time.NewTicker(s.opt.Poll)
+	defer tick.Stop()
+	for range tick.C {
+		s.superviseOnce()
+	}
+}
+
+func (s *Server) superviseOnce() {
+	s.mu.Lock()
+	s.rollMonthLocked()
+	ingested := s.ingestInbox()
+	type snap struct {
+		uid  string
+		meta NodeMeta
+		up   bool
+	}
+	var snaps []snap
+	for uid, meta := range s.st.Nodes {
+		up := false
+		if n := s.nodes[uid]; n != nil && n.cur != nil && n.cur.Up() {
+			up = true
+		}
+		snaps = append(snaps, snap{uid: uid, meta: *meta, up: up})
+	}
+	s.mu.Unlock()
+	if ingested > 0 {
+		logf("inbox ingested: %d", ingested)
+	}
+	for _, sn := range snaps {
+		meta := sn.meta
+		if !sn.up {
+			node := Node{IP: meta.NodeIP, Hostname: meta.Node, Country: meta.Country}
+			s.mu.Lock()
+			slot := s.allocSlotLocked()
+			var batch []string
+			if meta.Cred != "" {
+				batch = []string{meta.Cred}
+			}
+			s.mu.Unlock()
+			if _, err := s.provision(sn.uid, &meta, node, batch, slot); err != "" {
+				logf("%s: reprovision failed (%s) → rotating account", sn.uid, err)
+				if _, err2 := s.rotateAccount(sn.uid, "tunnel dead"); err2 != "" {
+					logf("%s: rotate failed (%s)", sn.uid, err2)
+				}
+			} else {
+				logf("%s: tunnel re-provisioned", sn.uid)
+			}
+			continue
+		}
+		label := meta.Cred
+		accounts := s.accountsByLabel()
+		acct, ok := accounts[label]
+		if !ok {
+			continue
+		}
+		s.mu.Lock()
+		used, limit := s.acctUsedLocked(label), s.acctLimitLocked(acct)
+		s.mu.Unlock()
+		if limit > 0 && float64(used) >= float64(limit)*s.opt.QuotaProbe {
+			rep := s.probeQuota(acct)
+			if rep != nil && rep.Max > 0 && float64(rep.Used) >= float64(rep.Max)*s.opt.QuotaSoft {
+				if _, err := s.rotateAccount(sn.uid, fmt.Sprintf("api quota %d/%d", rep.Used, rep.Max)); err != "" {
+					logf("%s: rotate failed (%s)", sn.uid, err)
+				}
+				continue
+			}
+			if rep != nil && rep.Max > 0 {
+				s.mu.Lock()
+				used, limit = s.acctUsedLocked(label), s.acctLimitLocked(acct)
+				s.mu.Unlock()
+			}
+		}
+		if limit > 0 && float64(used) >= float64(limit)*s.opt.QuotaSoft {
+			if _, err := s.rotateAccount(sn.uid, fmt.Sprintf("quota %d/%d", used, limit)); err != "" {
+				logf("%s: rotate failed (%s)", sn.uid, err)
+			}
+		}
+	}
+}
+
+func logf(format string, args ...any) {
+	fmt.Printf("[pool] "+format+"\n", args...)
+}

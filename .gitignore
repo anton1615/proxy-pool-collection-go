@@ -1,0 +1,7 @@
+# Build output
+dist/
+/ppc
+
+# Runtime configuration and logs
+webui/config.json
+*.log
