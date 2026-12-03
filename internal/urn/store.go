@@ -36,6 +36,11 @@ type Instance struct {
 
 	front   *Front
 	backend *backend
+	// parked is an idle adapter stopped on purpose; the next connection
+	// restarts it. wakeAt (epoch seconds) spaces failed restarts. Both are
+	// guarded by manager.mu.
+	parked bool
+	wakeAt float64
 }
 
 // cooldownEntry is one row of the cooldown ledger.

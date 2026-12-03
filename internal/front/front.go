@@ -69,6 +69,7 @@ type Server struct {
 
 	accepted atomic.Int64
 	bridged  atomic.Int64
+	lastIn   atomic.Int64
 	fails    map[string]int
 	failMu   sync.Mutex
 	lastEmit time.Time
@@ -113,6 +114,7 @@ func (s *Server) Start(target func() (Target, error)) error {
 	if s.BufferSize <= 0 {
 		s.BufferSize = 64 * 1024
 	}
+	s.lastIn.Store(s.Now().UnixNano())
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
@@ -126,6 +128,7 @@ func (s *Server) Start(target func() (Target, error)) error {
 					continue
 				}
 			}
+			s.lastIn.Store(s.Now().UnixNano())
 			s.accepted.Add(1)
 			s.wg.Add(1)
 			go func() {
@@ -190,6 +193,22 @@ func (s *Server) RelayCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.reqs)
+}
+
+// IdleFor reports how long the port has seen no client: no accept and no
+// relay byte in either direction.
+func (s *Server) IdleFor() time.Duration {
+	last := s.lastIn.Load()
+	s.mu.Lock()
+	for _, r := range s.reqs {
+		for _, stamp := range [2]int64{r.lastUp.Load(), r.lastDown.Load()} {
+			if stamp > last {
+				last = stamp
+			}
+		}
+	}
+	s.mu.Unlock()
+	return s.Now().Sub(time.Unix(0, last))
 }
 
 // FailCounts returns the accumulated failure map (per-port delta window).

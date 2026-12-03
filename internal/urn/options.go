@@ -50,7 +50,9 @@ const (
 	DefaultProbeSample        = 24
 	DefaultBackendReadySecs   = 15.0
 	DefaultBurstReadySecs     = 45.0
+	defaultWakeBackoffSecs    = 15.0
 	defaultPollIntervalSecs   = 300.0
+	defaultIdleTTLSecs        = 1200.0
 	defaultBindWaitSecs       = 90.0
 	defaultAPIPort            = 8090
 	pickMemory                = 100
@@ -84,6 +86,7 @@ type Options struct {
 	APIBindHost  string
 	APIPort      int
 	PollInterval float64 // seconds
+	IdleTTL      float64 // seconds
 	UIToken      string
 	Profile      Profile
 
@@ -127,6 +130,7 @@ func DefaultOptions() Options {
 		BindWait:         defaultBindWaitSecs,
 		APIPort:          defaultAPIPort,
 		PollInterval:     defaultPollIntervalSecs,
+		IdleTTL:          defaultIdleTTLSecs,
 		Profile:          ProfileMain,
 		PublicPortBase:   DefaultPublicPortBase,
 		InternalPortBase: DefaultInternalPortBase,
@@ -168,6 +172,7 @@ func ParseArgs(argv []string) (Options, error) {
 	fs.StringVar(&o.APIBindHost, "api-bind-host", o.APIBindHost, "address the API listens on (default: --bind-host)")
 	fs.IntVar(&o.APIPort, "api-port", o.APIPort, "API port")
 	fs.Float64Var(&o.PollInterval, "poll-interval", o.PollInterval, "seconds between balance polls")
+	fs.Float64Var(&o.IdleTTL, "idle-ttl", o.IdleTTL, "seconds without traffic before an adapter is parked, 0 disables")
 	fs.StringVar(&o.UIToken, "ui-token", o.UIToken, "alias every API path under /<token>/")
 	fs.IntVar(&o.PublicPortBase, "public-port-base", o.PublicPortBase, "first public front port")
 	fs.IntVar(&o.InternalPortBase, "internal-port-base", o.InternalPortBase, "first internal urnproxy port")
@@ -240,7 +245,7 @@ func (o *Options) Validate() error {
 	if o.InternalPortBase <= 0 || o.InternalPortBase > 65535 {
 		return fmt.Errorf("--internal-port-base %d out of range", o.InternalPortBase)
 	}
-	if o.BindWait < 0 || o.PollInterval < 0 || o.KillReqGrace < 0 || o.KillRespGrace < 0 {
+	if o.BindWait < 0 || o.PollInterval < 0 || o.IdleTTL < 0 || o.KillReqGrace < 0 || o.KillRespGrace < 0 {
 		return errors.New("durations and graces must not be negative")
 	}
 	o.APIURL = strings.TrimRight(o.APIURL, "/")

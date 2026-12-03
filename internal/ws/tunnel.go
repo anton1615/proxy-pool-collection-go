@@ -64,7 +64,9 @@ func (s *Server) realStartTunnel(t *Tunnel) bool {
 		t.lastErr = "auth file: " + err.Error()
 		return false
 	}
-	logFile, err := os.OpenFile(t.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	// Truncated here: OpenVPN clears its own log seconds after spawn on a
+	// loaded host, and the wait below must not read the previous run.
+	logFile, err := os.OpenFile(t.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND|os.O_TRUNC, 0o644)
 	if err != nil {
 		t.lastErr = "log: " + err.Error()
 		return false

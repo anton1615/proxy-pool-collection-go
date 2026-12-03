@@ -23,6 +23,11 @@ type Front struct {
 	ln      net.Listener
 	closed  atomic.Bool
 
+	// wake restarts a parked backend and returns its address; nil parks
+	// nothing. lastIn is when the port last accepted a connection.
+	wake   func() string
+	lastIn atomic.Int64
+
 	mu     sync.Mutex
 	relays map[uint64]*relay
 	nextID uint64
@@ -39,6 +44,7 @@ type relay struct {
 func newFront(host string, port int, bridge bool) *Front {
 	f := &Front{host: host, port: port, bridge: bridge, relays: map[uint64]*relay{}}
 	f.backend.Store("")
+	f.lastIn.Store(time.Now().UnixNano())
 	return f
 }
 
@@ -99,14 +105,31 @@ func (f *Front) totalRelays() int {
 	return len(f.relays)
 }
 
+// idleFor reports how long the port has seen no client: no accept and no
+// relay byte in either direction.
+func (f *Front) idleFor() time.Duration {
+	last := f.lastIn.Load()
+	f.mu.Lock()
+	for _, r := range f.relays {
+		for _, stamp := range [2]int64{r.lastUp.Load(), r.lastDown.Load()} {
+			if stamp > last {
+				last = stamp
+			}
+		}
+	}
+	f.mu.Unlock()
+	return time.Since(time.Unix(0, last))
+}
+
 // killIdle closes connections on backend that have been silent in both
-// directions past their grace. A request awaiting its first byte keeps
-// lastDown fresh; a live stream keeps lastUp fresh.
+// directions past their grace and forgets them at once, so relayCount drops
+// with them. A request awaiting its first byte keeps lastDown fresh; a live
+// stream keeps lastUp fresh.
 func (f *Front) killIdle(backend string, graceReq, graceResp time.Duration) int {
 	now := time.Now().UnixNano()
 	f.mu.Lock()
 	var doomed []*relay
-	for _, r := range f.relays {
+	for id, r := range f.relays {
 		if r.backend != backend {
 			continue
 		}
@@ -116,6 +139,7 @@ func (f *Front) killIdle(backend string, graceReq, graceResp time.Duration) int 
 		if now-r.lastUp.Load() < int64(graceResp) {
 			continue
 		}
+		delete(f.relays, id)
 		doomed = append(doomed, r)
 	}
 	f.mu.Unlock()
@@ -127,7 +151,11 @@ func (f *Front) killIdle(backend string, graceReq, graceResp time.Duration) int 
 }
 
 func (f *Front) handle(client net.Conn) {
+	f.lastIn.Store(time.Now().UnixNano())
 	backendAddr := f.currentBackend()
+	if backendAddr == "" && f.wake != nil {
+		backendAddr = f.wake()
+	}
 	if backendAddr == "" {
 		_ = client.Close()
 		return

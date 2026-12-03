@@ -112,6 +112,7 @@ func runFoxy(args []string) {
 	fs.IntVar(&opt.APIPort, "api-port", 8080, "API port")
 	fs.StringVar(&opt.UIToken, "ui-token", "", "UI path token")
 	fs.IntVar(&opt.PublicBase, "public-port-base", 20000, "first client port")
+	fs.DurationVar(&opt.IdleTTL, "idle-ttl", time.Hour, "park a backend after this much idle time; 0 disables")
 	fs.IntVar(&opt.InternalBase, "internal-port-base", 30000, "first backend port")
 	fs.StringVar(&opt.AuthDir, "auth-dir", "", "FxA credentials directory")
 	fs.Parse(args)

@@ -35,6 +35,7 @@ const (
 	retireStop        = 10 * time.Second
 	serverListMaxAge  = 10 * time.Minute
 	accountRefresh    = 10 * time.Minute
+	parkEvery         = 30 * time.Second
 )
 
 // Options mirror the wrapper's flags; additions are new flags only (KTD5).
@@ -55,6 +56,9 @@ type Options struct {
 	Guardian     string
 	ProbeEvery   time.Duration
 	RotateFrac   float64
+
+	// IdleTTL parks a backend after this much idle time; zero never parks.
+	IdleTTL time.Duration
 	// Probe is injected by tests; production uses the FxA/Guardian client.
 	Probe func(string) (ProbeResult, error)
 	// FetchServers is injected by tests; production reads Remote Settings.
@@ -81,6 +85,13 @@ type Instance struct {
 
 	front   *front.Server
 	backend *supervise.Proc
+	// parked is an idle backend stopped on purpose; the next connection
+	// restarts it. wake serializes those restarts and wakeAt spaces the failed
+	// ones. Every field is guarded by Pool.mu.
+	parked    bool
+	wake      sync.Mutex
+	wakeFails int
+	wakeAt    time.Time
 }
 
 // Account is one pool token row.
@@ -213,11 +224,13 @@ func (p *Pool) loops(ctx context.Context) {
 	slow := time.NewTicker(time.Minute)
 	probe := time.NewTicker(p.opt.ProbeEvery)
 	refresh := time.NewTicker(accountRefresh)
+	park := time.NewTicker(parkEvery)
 	defer rec.Stop()
 	defer flush.Stop()
 	defer slow.Stop()
 	defer probe.Stop()
 	defer refresh.Stop()
+	defer park.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -235,6 +248,8 @@ func (p *Pool) loops(ctx context.Context) {
 			p.refreshAccounts()
 		case <-probe.C:
 			go p.probeAll()
+		case <-park.C:
+			p.parkIdle()
 		}
 	}
 }
@@ -426,9 +441,7 @@ func (p *Pool) bindLocked(in *Instance) bool {
 	fr := &front.Server{Bind: p.opt.BindHost, Port: in.PublicPort, Log: p.events,
 		Every: time.Minute}
 	if err := fr.Start(func() (front.Target, error) {
-		p.mu.Lock()
-		addr := p.backendAddr(in)
-		p.mu.Unlock()
+		addr := p.targetAddr(in)
 		return front.Target{Addr: addr, UID: in.UID, Backend: addr}, nil
 	}); err != nil {
 		return false
@@ -437,7 +450,9 @@ func (p *Pool) bindLocked(in *Instance) bool {
 	return p.spawnLocked(in, in.Tokens, "create")
 }
 
-func (p *Pool) spawnLocked(in *Instance, tokens []string, why string) bool {
+// startLocked launches the backend process and returns without waiting for
+// it. Caller holds p.mu.
+func (p *Pool) startLocked(in *Instance, tokens []string, why string) bool {
 	poolFile := p.writePoolFile(in.UID, tokens)
 	logPath := filepath.Join(p.opt.PoolDir, "logs", safeName(in.UID)+".log")
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
@@ -477,14 +492,25 @@ func (p *Pool) spawnLocked(in *Instance, tokens []string, why string) bool {
 	in.backend = proc
 	p.events.Emit("spawn", map[string]any{"uid": in.UID, "why": why,
 		"pid": proc.PID(), "port": in.InternalPort})
-	return p.waitReady(in)
+	return true
 }
 
-func (p *Pool) waitReady(in *Instance) bool {
+// spawnLocked is startLocked plus the readiness wait; a parked instance comes
+// back only once its backend answers. Caller holds p.mu.
+func (p *Pool) spawnLocked(in *Instance, tokens []string, why string) bool {
+	if !p.startLocked(in, tokens, why) || !p.waitReady(in, in.backend) {
+		return false
+	}
+	in.parked = false
+	return true
+}
+
+// waitReady polls the backend port until it accepts, or the child dies.
+func (p *Pool) waitReady(in *Instance, proc *supervise.Proc) bool {
 	deadline := time.Now().Add(p.opt.ReadyTimeout)
 	for time.Now().Before(deadline) {
 		select {
-		case <-in.backend.Done():
+		case <-proc.Done():
 			return false
 		case <-time.After(200 * time.Millisecond):
 		}
@@ -495,6 +521,101 @@ func (p *Pool) waitReady(in *Instance) bool {
 		}
 	}
 	return false
+}
+
+// backoffSteps spaces consecutive failed starts, in seconds.
+var backoffSteps = [...]int{15, 60, 180, 300}
+
+// targetAddr resolves the backend for one accepted connection, restarting a
+// parked instance first.
+func (p *Pool) targetAddr(in *Instance) string {
+	p.mu.Lock()
+	parked := in.parked
+	p.mu.Unlock()
+	if parked {
+		p.wake(in)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if in.parked {
+		return ""
+	}
+	return p.backendAddr(in)
+}
+
+// wake restarts a parked backend for an arriving connection. The instance's
+// wake lock lets one caller start it while the others wait, so p.mu stays
+// free while foxyvpn comes up.
+func (p *Pool) wake(in *Instance) bool {
+	in.wake.Lock()
+	defer in.wake.Unlock()
+	p.mu.Lock()
+	if !in.parked {
+		up := in.backend != nil
+		p.mu.Unlock()
+		return up
+	}
+	if time.Now().Before(in.wakeAt) {
+		p.mu.Unlock()
+		return false
+	}
+	started := p.startLocked(in, append([]string(nil), in.Tokens...), "wake")
+	proc := in.backend
+	p.mu.Unlock()
+	if !started {
+		return false
+	}
+	ok := p.waitReady(in, proc)
+	p.mu.Lock()
+	stale, delay := false, 0
+	if ok {
+		in.wakeFails = 0
+		if in.backend == proc {
+			in.parked = false
+		}
+	} else if in.backend == proc {
+		// Back to parked: a failed start never leaves a half-up instance.
+		in.parked, in.backend = true, nil
+		stale = true
+		in.wakeFails++
+		delay = backoffSteps[min(in.wakeFails-1, 3)]
+		in.wakeAt = time.Now().Add(time.Duration(delay) * time.Second)
+	}
+	attempt := in.wakeFails
+	p.mu.Unlock()
+	if stale {
+		proc.Stop(retireStop)
+	}
+	p.events.Emit("recovery", map[string]any{"uid": in.UID, "attempt": attempt, "ok": ok,
+		"degraded": !ok, "delay": delay})
+	return ok
+}
+
+// parkIdle stops the backend of every instance whose port saw no client for
+// IdleTTL. The public port stays bound, so the next connection wakes it.
+func (p *Pool) parkIdle() {
+	if p.opt.IdleTTL <= 0 {
+		return
+	}
+	var procs []*supervise.Proc
+	p.mu.Lock()
+	for _, in := range p.inst {
+		if in.parked || in.backend == nil || in.front == nil || in.front.IdleFor() < p.opt.IdleTTL {
+			continue
+		}
+		in.front.KillIdle(p.opt.IdleTTL, p.opt.IdleTTL)
+		if in.front.RelayCount() != 0 {
+			continue
+		}
+		in.parked = true
+		procs = append(procs, in.backend)
+		in.backend = nil
+		p.events.Emit("park", map[string]any{"uid": in.UID, "pid": procs[len(procs)-1].PID()})
+	}
+	p.mu.Unlock()
+	for _, proc := range procs {
+		proc.Stop(retireStop)
+	}
 }
 
 func (p *Pool) recoverOnce() {
@@ -511,7 +632,7 @@ func (p *Pool) recoverOnce() {
 				"ran_s": int64(in.backend.RanSeconds())})
 			attempt := p.backoff[uid] + 1
 			p.backoff[uid] = attempt
-			delay := []int{15, 60, 180, 300}[min(attempt-1, 3)]
+			delay := backoffSteps[min(attempt-1, 3)]
 			p.events.Emit("recovery", map[string]any{"uid": uid, "attempt": attempt,
 				"ok": false, "degraded": attempt > 3, "delay": delay})
 			go p.respawn(uid, time.Duration(delay)*time.Second)
@@ -816,7 +937,7 @@ func (p *Pool) writePoolFile(uid string, tokens []string) string {
 // ---- JSON views ----
 
 func (p *Pool) instanceJSON(in *Instance) map[string]any {
-	return map[string]any{
+	out := map[string]any{
 		"uid": in.UID, "port": in.PublicPort,
 		"proxy":      fmt.Sprintf("socks5://%s:%d", p.opt.BindHost, in.PublicPort),
 		"country":    in.Country,
@@ -825,6 +946,10 @@ func (p *Pool) instanceJSON(in *Instance) map[string]any {
 		"created_at": in.CreatedAt, "rotated_at": in.RotatedAt,
 		"backend_alive": in.backend != nil,
 	}
+	if in.parked {
+		out["parked"] = true
+	}
+	return out
 }
 
 func (p *Pool) subscription(uid string) string {
@@ -890,10 +1015,12 @@ func (p *Pool) uiState() map[string]any {
 			acc, _ := in.front.Stats()
 			item["relays"] = acc
 		}
-		st := p.statusFile(in)
-		item["accepting"] = st["accepting"]
-		item["reason"] = st["reason"]
-		item["seconds_until_expiry"] = st["seconds_until_expiry"]
+		if !in.parked {
+			st := p.statusFile(in)
+			item["accepting"] = st["accepting"]
+			item["reason"] = st["reason"]
+			item["seconds_until_expiry"] = st["seconds_until_expiry"]
+		}
 		list = append(list, item)
 	}
 	return map[string]any{"host": p.opt.BindHost, "instances": list,

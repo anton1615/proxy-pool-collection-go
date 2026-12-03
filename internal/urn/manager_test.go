@@ -14,7 +14,7 @@ func TestEmbeddedUI(t *testing.T) {
 	if !strings.HasSuffix(uiHTML, "</html>\n") {
 		t.Fatalf("ui tail: %q", uiHTML[len(uiHTML)-20:])
 	}
-	if runes := utf8.RuneCountInString(uiHTML); runes != 10618 {
+	if runes := utf8.RuneCountInString(uiHTML); runes != 10646 {
 		t.Fatalf("ui runes = %d; extraction changed", runes)
 	}
 	for _, needle := range []string{"urn 節點", `api("ui-state")`, `api("rotate", {uid: i.uid})`, "setInterval"} {

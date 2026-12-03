@@ -16,7 +16,7 @@ async function tick() {
     "free " + a.free + " · assigned " + a.assigned + " · dead " + a.dead + " · quarantined " + a.quarantined;
   document.getElementById("rows").innerHTML = (s.instances || []).map(i =>
     "<tr><td>" + esc(i.uid) + "<td>" + esc(i.port) + "<td>" + esc(i.country) +
-    "<td>" + esc(i.accounts) + "<td>" + esc(i.backend_alive) + "<td>" + esc(i.accepting) + "</tr>").join("");
+    "<td>" + esc(i.accounts) + "<td>" + esc(i.parked ? "parked" : i.backend_alive) + "<td>" + esc(i.accepting) + "</tr>").join("");
 }
 tick(); setInterval(tick, 5000);
 </script>`

@@ -45,6 +45,7 @@ type Options struct {
 	KillReq    time.Duration
 	SlotOffset int
 	TunBase    int
+	IdleTTL    time.Duration
 	// StartTunnel is a test seam; nil runs the real OpenVPN + inner SOCKS.
 	StartTunnel func(*Tunnel) bool
 }
@@ -57,6 +58,7 @@ func DefaultOptions() Options {
 		WSAPI: "https://api.windscribe.com", WSPort: 443, WSProto: "udp",
 		APIPerNode: 3, Poll: 120 * time.Second, QuotaSoft: 0.92, QuotaProbe: 0.75,
 		ProbeGap: 600 * time.Second, KillResp: 15 * time.Second, KillReq: 30 * time.Second,
+		IdleTTL: 20 * time.Minute,
 	}
 	opt.TunBase = 200
 	opt.StatePath = filepath.Join(base, "state.json")
@@ -108,6 +110,9 @@ func DefaultOptions() Options {
 	}
 	if v := os.Getenv("KILL_REQ_GRACE"); v != "" {
 		opt.KillReq = time.Duration(atof(v, 30) * float64(time.Second))
+	}
+	if v := os.Getenv("IDLE_TTL"); v != "" {
+		opt.IdleTTL = time.Duration(atoi(v, 1200)) * time.Second
 	}
 	return opt
 }
@@ -246,6 +251,12 @@ type runtimeNode struct {
 	relay    *Relay
 	cur      *Tunnel
 	draining []*Tunnel
+	// parked is an idle tunnel stopped on purpose; the next connection
+	// restarts it in slot. wake serializes those restarts. Every field is
+	// guarded by Server.mu.
+	parked bool
+	slot   int
+	wake   sync.Mutex
 }
 
 // New loads state; callers run Serve to bind.

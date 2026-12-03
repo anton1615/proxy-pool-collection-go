@@ -530,7 +530,7 @@ func (m *manager) createInstance(uid, country, proxy string) (*Instance, error) 
 	if err := m.st.putInstance(inst); err != nil {
 		return nil, err
 	}
-	front := newFront(m.opts.BindHost, publicPort, m.opts.Profile != ProfileRoar)
+	front := m.newFront(inst, publicPort)
 	if err := front.start(); err != nil {
 		_ = m.st.deleteInstance(uid)
 		return nil, err
@@ -605,6 +605,7 @@ func (m *manager) swapBackend(inst *Instance, tokens []string, internalPort int,
 
 	m.mu.Lock()
 	inst.backend = backend
+	inst.parked = false
 	inst.Tokens = tokens
 	inst.InternalPort = internalPort
 	inst.RotatedAt = m.nowFloat()
@@ -643,6 +644,100 @@ func (m *manager) retireBackend(front *Front, old *backend) {
 		time.Sleep(drainPollSeconds * time.Second)
 	}
 	old.stop(10 * time.Second)
+}
+
+// newFront binds an instance's public port; a connection to a parked
+// instance wakes its adapter first.
+func (m *manager) newFront(inst *Instance, port int) *Front {
+	front := newFront(m.opts.BindHost, port, m.opts.Profile != ProfileRoar)
+	front.wake = func() string { return m.wake(inst) }
+	return front
+}
+
+// parkLoop parks the adapter of every instance idle for IdleTTL seconds.
+func (m *manager) parkLoop(ctx context.Context) {
+	if m.opts.IdleTTL <= 0 {
+		return
+	}
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.parkIdle()
+		}
+	}
+}
+
+func (m *manager) parkIdle() {
+	ttl := durationSeconds(m.opts.IdleTTL)
+	for _, uid := range m.instanceUIDs() {
+		unlock := m.lockUID(uid)
+		if inst := m.getInstance(uid); inst != nil {
+			m.parkInstance(inst, ttl)
+		}
+		unlock()
+	}
+}
+
+// parkInstance stops an idle adapter and keeps its public port, so the next
+// connection wakes it. Stale keep-alives are cut first; a relay still moving
+// keeps the adapter up.
+func (m *manager) parkInstance(inst *Instance, ttl time.Duration) {
+	m.mu.Lock()
+	backend, front, parked := inst.backend, inst.front, inst.parked
+	m.mu.Unlock()
+	if parked || backend == nil || !backend.alive() || front == nil || front.idleFor() < ttl {
+		return
+	}
+	target := net.JoinHostPort("127.0.0.1", strconv.Itoa(backend.port))
+	front.killIdle(target, ttl, ttl)
+	if front.relayCount(target) != 0 {
+		return
+	}
+	m.logf("  %s: idle %s, adapter parked (public port kept)", inst.UID, ttl)
+	m.mu.Lock()
+	inst.parked, inst.backend = true, nil
+	m.mu.Unlock()
+	front.pointAt("")
+	backend.stop(10 * time.Second)
+}
+
+// wake restarts a parked instance's adapter and returns its address; "" while
+// it is down. The uid lock lets one connection start it while the others
+// wait for the result.
+func (m *manager) wake(inst *Instance) string {
+	unlock := m.lockUID(inst.UID)
+	defer unlock()
+	m.mu.Lock()
+	parked, backend, wakeAt := inst.parked, inst.backend, inst.wakeAt
+	port := inst.InternalPort
+	tokens := append([]string(nil), inst.Tokens...)
+	m.mu.Unlock()
+	if !parked {
+		if backend != nil && backend.alive() {
+			return net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+		}
+		return ""
+	}
+	if m.nowFloat() < wakeAt {
+		return ""
+	}
+	m.logf("  %s: waking parked adapter", inst.UID)
+	ok, err := m.swapBackend(inst, tokens, port, false, readyTimeout(), true)
+	if err != nil || !ok {
+		// A failed start must not turn a retrying client into a spawn loop.
+		m.mu.Lock()
+		inst.wakeAt = m.nowFloat() + defaultWakeBackoffSecs
+		m.mu.Unlock()
+		return ""
+	}
+	m.mu.Lock()
+	port = inst.InternalPort
+	m.mu.Unlock()
+	return net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 }
 
 func durationSeconds(seconds float64) time.Duration {
@@ -758,8 +853,9 @@ func (m *manager) checkRotations(ctx context.Context) {
 		if inst != nil {
 			m.mu.Lock()
 			tokens := append([]string(nil), inst.Tokens...)
+			parked := inst.parked
 			m.mu.Unlock()
-			if len(tokens) > 0 {
+			if len(tokens) > 0 && !parked {
 				accounts, err := m.st.accounts()
 				if err == nil {
 					var best, limit int64
@@ -812,10 +908,10 @@ func (m *manager) supervise(ctx context.Context) {
 		inst := m.getInstance(uid)
 		if inst != nil {
 			m.mu.Lock()
-			backend := inst.backend
+			backend, parked := inst.backend, inst.parked
 			tokens := append([]string(nil), inst.Tokens...)
 			m.mu.Unlock()
-			if backend == nil || !backend.alive() {
+			if !parked && (backend == nil || !backend.alive()) {
 				why := "no backend"
 				if backend != nil {
 					why = "urnproxy exited"
@@ -848,7 +944,7 @@ func (m *manager) startup(ctx context.Context) error {
 		if len(tokens) == 0 {
 			tokens = m.allocateTokens(inst.UID, AccountsPerInstance)
 		}
-		front := newFront(m.opts.BindHost, inst.PublicPort, m.opts.Profile != ProfileRoar)
+		front := m.newFront(inst, inst.PublicPort)
 		if err := front.start(); err != nil {
 			return err
 		}
@@ -931,6 +1027,7 @@ type instanceView struct {
 	CreatedAt    float64 `json:"created_at"`
 	RotatedAt    float64 `json:"rotated_at"`
 	BackendAlive bool    `json:"backend_alive"`
+	Parked       bool    `json:"parked,omitempty"`
 }
 
 type statusInstance struct {
@@ -967,6 +1064,7 @@ func (m *manager) viewOf(inst *Instance) instanceView {
 		CreatedAt:    inst.CreatedAt,
 		RotatedAt:    inst.RotatedAt,
 		BackendAlive: inst.backend != nil && inst.backend.alive(),
+		Parked:       inst.parked,
 	}
 }
 
@@ -1107,6 +1205,7 @@ func runServer(ctx context.Context, opts Options) error {
 		return err
 	}
 	go m.mainLoop(ctx)
+	go m.parkLoop(ctx)
 	<-ctx.Done()
 	server.close()
 	m.shutdown()

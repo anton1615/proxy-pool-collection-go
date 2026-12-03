@@ -237,8 +237,9 @@ func (s *Server) nodeJSON(uid string) map[string]any {
 	}
 	var relay *Relay
 	var tun *Tunnel
+	parked := false
 	if n := s.nodes[uid]; n != nil {
-		relay, tun = n.relay, n.cur
+		relay, tun, parked = n.relay, n.cur, n.parked
 	}
 	s.mu.Unlock()
 	meta := copyMeta
@@ -259,6 +260,9 @@ func (s *Server) nodeJSON(uid string) map[string]any {
 		"quota":       s.quotaView(meta),
 		"created_at":  meta.CreatedAt,
 		"up":          tun != nil && tun.Up(),
+	}
+	if parked {
+		out["parked"] = true
 	}
 	if relay != nil {
 		out["active"] = relay.Active()
@@ -454,6 +458,7 @@ func (s *Server) Run() error {
 			logf("restore %s: ok", uid)
 		}
 	}
+	go s.parkLoop()
 	go s.superviseLoop()
 	srv := &http.Server{Addr: net.JoinHostPort(s.opt.BindHost, strconv.Itoa(s.opt.APIPort)),
 		Handler:           s.Handler(),

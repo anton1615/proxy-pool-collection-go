@@ -19,6 +19,10 @@ type Relay struct {
 	stop chan struct{}
 
 	target atomic.Int64
+	// wake brings a parked tunnel back and returns its inner port; nil parks
+	// nothing. lastIn is when the port last accepted a connection.
+	wake   func() int
+	lastIn atomic.Int64
 	mu     sync.Mutex
 	active int
 	byPort map[int]int
@@ -42,6 +46,7 @@ func startRelay(host string, port int) (*Relay, error) {
 	}
 	r := &Relay{port: port, ln: ln, stop: make(chan struct{}),
 		byPort: map[int]int{}, conns: map[uint64]*relayConn{}}
+	r.lastIn.Store(time.Now().UnixNano())
 	go r.acceptLoop()
 	return r, nil
 }
@@ -62,7 +67,11 @@ func (r *Relay) acceptLoop() {
 		if err != nil {
 			return
 		}
+		r.lastIn.Store(time.Now().UnixNano())
 		target := int(r.target.Load())
+		if target == 0 && r.wake != nil {
+			target = r.wake()
+		}
 		if target == 0 {
 			_ = c.Close()
 			continue
@@ -154,24 +163,24 @@ func (r *Relay) touch(id uint64, upstream bool) {
 	r.mu.Unlock()
 }
 
-// KillIdle closes connections on target whose request and response streams are
-// both past their grace. Active streams keep refreshing and survive.
+// KillIdle drops connections on target whose request and response streams are
+// both past their grace, so ActiveFor falls with them. Active streams keep
+// refreshing and survive.
 func (r *Relay) KillIdle(target int, graceReq, graceResp time.Duration) {
 	now := time.Now()
 	r.mu.Lock()
-	var victims []*relayConn
-	for _, e := range r.conns {
+	var victims []uint64
+	for id, e := range r.conns {
 		if e.port != target {
 			continue
 		}
 		if now.Sub(e.lastDown) >= graceReq && now.Sub(e.lastUp) >= graceResp {
-			victims = append(victims, e)
+			victims = append(victims, id)
 		}
 	}
 	r.mu.Unlock()
-	for _, e := range victims {
-		_ = e.c.Close()
-		_ = e.u.Close()
+	for _, id := range victims {
+		r.drop(id)
 	}
 }
 
@@ -180,6 +189,22 @@ func (r *Relay) ActiveFor(port int) int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.byPort[port]
+}
+
+// IdleFor reports how long the port has seen no client: no accept and no
+// relay byte in either direction.
+func (r *Relay) IdleFor() time.Duration {
+	last := r.lastIn.Load()
+	r.mu.Lock()
+	for _, e := range r.conns {
+		for _, stamp := range [2]time.Time{e.lastUp, e.lastDown} {
+			if n := stamp.UnixNano(); n > last {
+				last = n
+			}
+		}
+	}
+	r.mu.Unlock()
+	return time.Since(time.Unix(0, last))
 }
 
 // Close stops the listener and drops all live bridged connections.

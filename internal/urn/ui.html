@@ -181,7 +181,7 @@ async function copy(text) {
 
 function card(i) {
   const socks = "socks5://" + (S.host || location.hostname) + ":" + i.port;
-  const state = !i.backend_alive ? ["err", "後端離線"]
+  const state = i.parked ? ["ok", "閒置待命"] : !i.backend_alive ? ["err", "後端離線"]
     : i.accepting === false ? ["warn", "暫停接受：" + (i.reason || "draining")]
     : ["ok", "運作中"];
   const quota = i.quota_max_bytes

@@ -50,18 +50,26 @@ func (s *Server) provision(uid string, meta *NodeMeta, node Node, batch []string
 					return nil, "front bind: " + err.Error()
 				}
 				n = &runtimeNode{relay: relay}
+				relay.wake = func() int { return s.wake(uid) }
 				s.nodes[uid] = n
 			}
 			relay := n.relay
 			relay.SetTarget(tun.InnerPort)
 			old := n.cur
+			wasParked := n.parked
 			n.cur = tun
+			n.parked = false
 			m.Slots[strconv.Itoa(slot)] = SlotMeta{Slot: slot, Cred: tun.Label,
 				Dev: tun.Dev, InnerPort: tun.InnerPort, NodeIP: node.IP}
 			m.Cred, m.NodeIP = tun.Label, node.IP
 			m.Node, m.Country = node.Hostname, node.Country
 			m.Batch = keep
 			s.saveLocked()
+			if old == nil && wasParked && n.slot != slot {
+				// A parked tunnel leaves nothing to retire; its usage was
+				// folded at park time, so only the slot record goes.
+				s.settleSlotLocked(m, strconv.Itoa(n.slot))
+			}
 			if old != nil && old != tun && old.Slot != slot {
 				n.draining = append(n.draining, old)
 				go s.retireTunnel(uid, old, old.Slot)
@@ -318,6 +326,18 @@ func (s *Server) superviseLoop() {
 	}
 }
 
+// parkLoop parks every tunnel whose port saw no client for IdleTTL.
+func (s *Server) parkLoop() {
+	if s.opt.IdleTTL <= 0 {
+		return
+	}
+	tick := time.NewTicker(30 * time.Second)
+	defer tick.Stop()
+	for range tick.C {
+		s.parkIdle()
+	}
+}
+
 func (s *Server) superviseOnce() {
 	s.mu.Lock()
 	s.rollMonthLocked()
@@ -330,8 +350,12 @@ func (s *Server) superviseOnce() {
 	var snaps []snap
 	for uid, meta := range s.st.Nodes {
 		up := false
-		if n := s.nodes[uid]; n != nil && n.cur != nil && n.cur.Up() {
-			up = true
+		if n := s.nodes[uid]; n != nil {
+			// A parked node has no tunnel on purpose; a connection wakes it.
+			if n.parked {
+				continue
+			}
+			up = n.cur != nil && n.cur.Up()
 		}
 		snaps = append(snaps, snap{uid: uid, meta: *meta, up: up})
 	}
@@ -389,6 +413,106 @@ func (s *Server) superviseOnce() {
 			}
 		}
 	}
+}
+
+// parkIdle stops the tunnel of every node whose port saw no client for
+// IdleTTL. The public port stays bound, so the next connection wakes it.
+func (s *Server) parkIdle() {
+	s.mu.Lock()
+	uids := make([]string, 0, len(s.nodes))
+	for uid, n := range s.nodes {
+		if !n.parked && n.cur != nil && n.relay != nil && n.relay.IdleFor() >= s.opt.IdleTTL {
+			uids = append(uids, uid)
+		}
+	}
+	s.mu.Unlock()
+	for _, uid := range uids {
+		s.parkNode(uid)
+	}
+}
+
+// parkNode stops a node's idle tunnel, keeping its slot, account and port.
+// Usage is folded before the device goes away: the tunnel comes back with
+// zeroed counters.
+func (s *Server) parkNode(uid string) {
+	s.mu.Lock()
+	n := s.nodes[uid]
+	s.mu.Unlock()
+	if n == nil {
+		return
+	}
+	n.wake.Lock()
+	defer n.wake.Unlock()
+	s.mu.Lock()
+	ttl := s.opt.IdleTTL
+	tun := n.cur
+	if n.parked || tun == nil || n.relay == nil || n.relay.IdleFor() < ttl {
+		s.mu.Unlock()
+		return
+	}
+	n.relay.KillIdle(tun.InnerPort, ttl, ttl)
+	if n.relay.ActiveFor(tun.InnerPort) != 0 {
+		s.mu.Unlock()
+		return
+	}
+	rx, tx := s.devBytes(tun.Dev)
+	n.parked, n.cur, n.slot = true, nil, tun.Slot
+	s.mu.Unlock()
+	n.relay.SetTarget(0)
+	tun.Stop()
+	s.mu.Lock()
+	s.acctStateLocked(tun.Label).UsedBytes += rx + tx
+	s.saveLocked()
+	s.mu.Unlock()
+	logf("%s: idle %s, tunnel parked in slot %d (port kept)", uid, ttl, tun.Slot)
+}
+
+// wake restarts a parked node's tunnel for an arriving connection and returns
+// its inner port; 0 while it is down. The node's wake lock lets one caller
+// provision while the others wait for the result.
+func (s *Server) wake(uid string) int {
+	s.mu.Lock()
+	n := s.nodes[uid]
+	s.mu.Unlock()
+	if n == nil {
+		return 0
+	}
+	n.wake.Lock()
+	defer n.wake.Unlock()
+	s.mu.Lock()
+	m := s.st.Nodes[uid]
+	if m == nil {
+		s.mu.Unlock()
+		return 0
+	}
+	target, slot := 0, n.slot
+	if n.cur != nil {
+		target = n.cur.InnerPort
+	}
+	parked := n.parked
+	node := Node{IP: m.NodeIP, Hostname: m.Node, Country: m.Country}
+	batch := append([]string{m.Cred}, m.Batch...)
+	s.mu.Unlock()
+	if target != 0 || !parked {
+		return target
+	}
+	_, err := s.provision(uid, m, node, batch, slot)
+	s.mu.Lock()
+	woke := n.cur != nil
+	if woke {
+		target = n.cur.InnerPort
+	} else {
+		// A tunnel that will not come back is a dead one: the supervisor's
+		// reprovision path owns it now, not every retrying client.
+		n.parked = false
+	}
+	s.mu.Unlock()
+	if woke {
+		logf("%s: woke parked tunnel in slot %d", uid, slot)
+	} else {
+		logf("%s: wake failed (%s)", uid, err)
+	}
+	return target
 }
 
 func logf(format string, args ...any) {
