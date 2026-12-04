@@ -13,8 +13,6 @@ import (
 	"time"
 )
 
-const mozillaVPNUserAgent = "MozillaVPN/2.35.0 (sys:linux; iap:true)"
-
 // proxyEnvVars is checked in the same order common CLI tools use: an
 // explicit all-protocols override first, then protocol-specific vars,
 // uppercase before lowercase.
@@ -62,14 +60,7 @@ func newControlPlane(cfg Config) (*controlPlane, error) {
 	if proxy == "" {
 		proxy = envProxyURL()
 	}
-	tr := &http.Transport{
-		ForceAttemptHTTP2:   true,
-		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
-		DisableCompression:  true,
-		MaxIdleConns:        16,
-		IdleConnTimeout:     90 * time.Second,
-		TLSHandshakeTimeout: cfg.APITimeout,
-	}
+	tr := controlPlaneTransport()
 	if proxy != "" {
 		normalized, err := normalizeProxyURL(proxy)
 		if err != nil {
@@ -79,7 +70,18 @@ func newControlPlane(cfg Config) (*controlPlane, error) {
 		if err != nil {
 			return nil, err
 		}
-		tr.Proxy = http.ProxyURL(pu)
+		// The transport dials a proxy itself and owns the CONNECT exchange,
+		// so a proxied call keeps Go's own ClientHello.
+		// shortcut: Fastly may challenge the Go fingerprint through a proxy, upgrade when a proxied worker must pass
+		tr = &http.Transport{
+			Proxy:               http.ProxyURL(pu),
+			ForceAttemptHTTP2:   true,
+			TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
+			DisableCompression:  true,
+			MaxIdleConns:        16,
+			IdleConnTimeout:     90 * time.Second,
+			TLSHandshakeTimeout: cfg.APITimeout,
+		}
 	}
 	client := &http.Client{
 		Transport: tr,
@@ -128,7 +130,7 @@ func (cp *controlPlane) sendOnce(ctx context.Context, method, rawURL string, hea
 		req.Header.Set(k, v)
 	}
 	if req.Header.Get("User-Agent") == "" {
-		req.Header.Set("User-Agent", mozillaVPNUserAgent)
+		req.Header.Set("User-Agent", userAgent)
 	}
 	if req.Header.Get("Accept") == "" {
 		req.Header.Set("Accept", "application/json")

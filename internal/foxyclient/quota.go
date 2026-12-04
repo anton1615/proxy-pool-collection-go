@@ -26,7 +26,10 @@ const (
 	FirefoxClientID = "5882386c6d801776"
 	OAuthScope      = "profile https://identity.mozilla.com/apps/vpn"
 	guardianDefault = "https://vpn.mozilla.org"
-	userAgent       = "MozillaVPN/2.35.0 (sys:linux; iap:true)"
+	// Fastly answers the MozillaVPN/2.35 UA with 406 and then a captcha
+	// challenge on the FxA host. The live Python client was patched to drop it
+	// and sends httpx's default UA, which passes; match that.
+	userAgent = "python-httpx/0.29.0"
 )
 
 // Quota is the Guardian proxy-pass quota snapshot.
@@ -64,7 +67,7 @@ type Client struct {
 
 // New builds a client with production defaults.
 func New() *Client {
-	return &Client{HTTP: &http.Client{Timeout: 30 * time.Second},
+	return &Client{HTTP: &http.Client{Timeout: 30 * time.Second, Transport: controlPlaneTransport()},
 		FXABase: FXAServer, Guardian: guardianDefault,
 		Now: time.Now, Nonce: func() []byte {
 			b := make([]byte, 6)

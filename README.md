@@ -23,7 +23,7 @@ Python roles, so a host keeps its `db.sqlite`, `register.json` and
 
 | Command | Role | Listens | Inputs |
 |---|---|---|---|
-| `ppc foxy` | FoxyVPN pool: HTTP API, one SOCKS front per uid, one supervised `foxyvpn` backend per instance | 8080 | `--pool pool.txt` (FxA session tokens), `--auth-dir`, `--db db.sqlite`, `--foxyvpn <binary>` |
+| `ppc foxy` | FoxyVPN pool: HTTP API, one SOCKS front per uid, one supervised backend per instance | 8080 | `--pool pool.txt` (FxA session tokens), `--auth-dir`, `--db db.sqlite`; `--go-backend` runs the built-in `ppc foxy-backend` worker, otherwise `--foxyvpn <binary>` |
 | `ppc urn` | URnetwork pool: HTTP API, SOCKS fronts, `urnproxy` backends, rotate by uid | 8090 | `pool.txt` (seedphrases), `db.sqlite`, `URNPROXY=<binary>`; `--bind-host`, `--ui-token` |
 | `ppc ws` | Windscribe pool: account quota, one OpenVPN slot per client, dashboard | 8094 | `--base <state dir>` holding `serverlist.json` and `state.json`; `--ui-token` |
 | `ppc urn-hub` | One URnetwork provider round: pages the public list into `hub.sqlite`, writes `hub-open.json` | – | `--dir` |
@@ -76,6 +76,10 @@ while :; do /usr/local/bin/ppc urn-hub --dir /srv/urn; sleep 1800; done
 
 The pools and the speed daemons run without a loop. `ppc foxy` and `ppc urn`
 start one backend process per client uid and restart a backend that exits.
+
+`ppc foxy` runs the Python `foxyvpn` client per instance unless it is started
+with `--go-backend`, which runs this binary's own `foxy-backend` worker: no
+venv, and about 7 MB of private memory per instance instead of about 35 MB.
 
 A pool parks a backend that saw no client for a while (`--idle-ttl`: 20 min
 for `urn` and `ws`, 1 h for `foxy`; `0` disables) and restarts it on the next
