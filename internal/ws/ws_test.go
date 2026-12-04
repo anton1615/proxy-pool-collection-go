@@ -530,3 +530,68 @@ func TestSupervisorMovesDeadServerToAnotherFreeOne(t *testing.T) {
 		t.Fatalf("tunnel not up: %+v", n)
 	}
 }
+
+// A tunnel that died on a healthy server comes back on that server, and a
+// node with no tunnel reuses its reserved slot instead of burning a new one.
+func TestReprovisionKeepsHealthyServerAndReservedSlot(t *testing.T) {
+	srv, dir := testServer(t)
+	writeAccount(t, dir, "u1")
+	writeAccount(t, dir, "u2")
+	srv.ingestInbox()
+	srv.opt.StartTunnel = func(tun *Tunnel) bool {
+		if tun.NodeIP == "198.51.100.1" {
+			tun.lastErr = "tunnel failed"
+			return false
+		}
+		tun.up.Store(true)
+		return true
+	}
+	h := srv.Handler()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost,
+		"/register?uid=live1&node=198.51.100.2&cc=US", nil))
+	if rec.Code != 200 {
+		t.Fatalf("register=%d %s", rec.Code, rec.Body)
+	}
+	srv.mu.Lock()
+	srv.nodes["live1"].cur.up.Store(false)
+	before := srv.st.NextSlot
+	srv.mu.Unlock()
+	m, err := srv.reprovision("live1")
+	if err != "" || m == nil {
+		t.Fatalf("reprovision meta=%+v err=%q", m, err)
+	}
+	srv.mu.Lock()
+	ip, burnt := srv.st.Nodes["live1"].NodeIP, srv.st.NextSlot-before
+	srv.mu.Unlock()
+	if ip != "198.51.100.2" {
+		t.Fatalf("healthy server replaced by %s", ip)
+	}
+	if burnt != 1 {
+		t.Fatalf("a live node takes one new slot, took %d", burnt)
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost,
+		"/register?uid=dead2&node=198.51.100.1&cc=US", nil))
+	if rec.Code != 500 {
+		t.Fatalf("dead register=%d %s", rec.Code, rec.Body)
+	}
+	srv.mu.Lock()
+	port, before := srv.st.Nodes["dead2"].PublicPort, srv.st.NextSlot
+	srv.mu.Unlock()
+	sl := `{"data":[{"name":"US East","short_name":"US-East","nodes":[{"hostname":"us2","ip":"198.51.100.2"}]}]}`
+	if err := os.WriteFile(filepath.Join(dir, "serverlist.json"), []byte(sl), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv.superviseOnce()
+	srv.mu.Lock()
+	meta, n, burnt := srv.st.Nodes["dead2"], srv.nodes["dead2"], srv.st.NextSlot-before
+	srv.mu.Unlock()
+	if meta == nil || meta.PublicPort != port || meta.NodeIP != "198.51.100.2" {
+		t.Fatalf("meta=%+v port=%d", meta, port)
+	}
+	if n == nil || n.cur == nil || n.cur.Slot != meta.PrimarySlot || burnt != 0 {
+		t.Fatalf("reserved slot not reused: burnt=%d node=%+v", burnt, n)
+	}
+}

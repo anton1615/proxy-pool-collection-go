@@ -285,7 +285,14 @@ func (s *Server) reprovision(uid string) (*NodeMeta, string) {
 		s.mu.Unlock()
 		return nil, "no such node"
 	}
+	// A dead tunnel may still hold its device, so a live node needs a new slot.
+	// Without one nothing holds the reserved slot: the first attempt reuses it,
+	// so a restore that lands on another server burns no slot number.
 	live := s.nodes[uid] != nil
+	slot := meta.PrimarySlot
+	if live {
+		slot = s.allocSlotLocked()
+	}
 	batch := append([]string{meta.Cred}, meta.Batch...)
 	stored := Node{IP: meta.NodeIP, Hostname: meta.Node, Country: meta.Country}
 	s.mu.Unlock()
@@ -300,25 +307,31 @@ func (s *Server) reprovision(uid string) (*NodeMeta, string) {
 	if len(acc) == 0 {
 		return nil, "account pool empty (wait for register to push accounts)"
 	}
-	try := func(n Node) (*NodeMeta, string) {
+	try := func(n Node) (*NodeMeta, string) { return s.provision(uid, meta, n, acc, slot) }
+	next := func() {
 		s.mu.Lock()
-		slot := s.allocSlotLocked()
+		slot = s.allocSlotLocked()
 		s.mu.Unlock()
-		return s.provision(uid, meta, n, acc, slot)
 	}
 	if !live {
 		if fresh := s.pickNode(stored.Country); fresh != nil && *fresh != stored {
 			if m, err := try(*fresh); err == "" {
 				return m, ""
 			}
+			next()
 		}
 	}
-	_, lastErr := try(stored)
-	if fresh := s.pickNode(stored.Country); fresh != nil && *fresh != stored {
-		logf("%s: %s on %s, moved to %s", uid, lastErr, stored.Hostname, fresh.Hostname)
-		return try(*fresh)
+	m, err := try(stored)
+	if err == "" {
+		return m, ""
 	}
-	return nil, lastErr
+	fresh := s.pickNode(stored.Country)
+	if fresh == nil || *fresh == stored {
+		return nil, err
+	}
+	next()
+	logf("%s: %s on %s, moved to %s", uid, err, stored.Hostname, fresh.Hostname)
+	return try(*fresh)
 }
 
 func (s *Server) deleteNode(uid string) bool {
