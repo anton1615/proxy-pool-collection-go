@@ -441,3 +441,33 @@ func TestMergeEnvOverrides(t *testing.T) {
 		t.Fatalf("duplicate keys remain: %v", got)
 	}
 }
+
+func TestLastClientIDAndTailOffset(t *testing.T) {
+	log := "stage: authclient\nmy clientID: 01a1\nold noise\nmy clientID: 01b2\nsocks5 server is listening\n"
+	if got := lastClientID(log); got != "01b2" {
+		t.Fatalf("lastClientID = %q, want 01b2", got)
+	}
+	if got := lastClientID("auth network client failed: Client limit exceeded.\n"); got != "" {
+		t.Fatalf("lastClientID on failure = %q, want empty", got)
+	}
+	if got := lastClientID("my clientID: 01c3\n"); got != "01c3" {
+		t.Fatalf("lastClientID trailing = %q, want 01c3", got)
+	}
+
+	path := filepath.Join(t.TempDir(), "adapter.log")
+	if err := os.WriteFile(path, []byte("my clientID: 01dead\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	offset := fileSize(path)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("my clientID: 01live\n"); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if got := lastClientID(adapterTail(path, offset)); got != "01live" {
+		t.Fatalf("adapterTail last id = %q, want 01live", got)
+	}
+}
