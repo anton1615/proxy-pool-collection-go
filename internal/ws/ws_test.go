@@ -450,3 +450,83 @@ func TestEmptyPoolKeepsReservation(t *testing.T) {
 		t.Fatalf("reservation lost: %+v", meta)
 	}
 }
+
+// A register whose tunnel cannot come up keeps the uid and its public port:
+// the retry on another server lands on the same port.
+func TestFailedProvisionKeepsPublicPort(t *testing.T) {
+	srv, dir := testServer(t)
+	writeAccount(t, dir, "u1")
+	srv.ingestInbox()
+	srv.opt.StartTunnel = func(tun *Tunnel) bool {
+		if tun.NodeIP == "198.51.100.1" {
+			tun.lastErr = "tunnel failed"
+			return false
+		}
+		tun.up.Store(true)
+		return true
+	}
+	reg := func(q string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/register?uid=dead1"+q, nil))
+		return rec
+	}
+	if rec := reg("&node=198.51.100.1&cc=US"); rec.Code != 500 {
+		t.Fatalf("dead register=%d %s", rec.Code, rec.Body)
+	}
+	srv.mu.Lock()
+	meta := srv.st.Nodes["dead1"]
+	srv.mu.Unlock()
+	if meta == nil || meta.PublicPort != srv.opt.FrontBase {
+		t.Fatalf("reservation lost: %+v", meta)
+	}
+	rec := reg("&node=198.51.100.2&cc=US")
+	if rec.Code != 200 {
+		t.Fatalf("retry=%d %s", rec.Code, rec.Body)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if int(got["public_port"].(float64)) != meta.PublicPort {
+		t.Fatalf("port moved: %v want %d", got["public_port"], meta.PublicPort)
+	}
+}
+
+// The supervisor replaces a server that will not connect instead of deleting
+// the node, and the public port does not change.
+func TestSupervisorMovesDeadServerToAnotherFreeOne(t *testing.T) {
+	srv, dir := testServer(t)
+	writeAccount(t, dir, "u1")
+	srv.ingestInbox()
+	srv.opt.StartTunnel = func(tun *Tunnel) bool {
+		if tun.NodeIP == "198.51.100.1" {
+			tun.lastErr = "tunnel failed"
+			return false
+		}
+		tun.up.Store(true)
+		return true
+	}
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost,
+		"/register?uid=move1&node=198.51.100.1&cc=US", nil))
+	if rec.Code != 500 {
+		t.Fatalf("dead register=%d %s", rec.Code, rec.Body)
+	}
+	sl := `{"data":[{"name":"US East","short_name":"US-East","nodes":[{"hostname":"us2","ip":"198.51.100.2"}]}]}`
+	if err := os.WriteFile(filepath.Join(dir, "serverlist.json"), []byte(sl), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv.superviseOnce()
+	srv.mu.Lock()
+	meta, n := srv.st.Nodes["move1"], srv.nodes["move1"]
+	srv.mu.Unlock()
+	if meta == nil {
+		t.Fatal("node deleted")
+	}
+	if meta.NodeIP != "198.51.100.2" || meta.PublicPort != srv.opt.FrontBase {
+		t.Fatalf("meta=%+v", meta)
+	}
+	if n == nil || n.cur == nil || !n.cur.Up() {
+		t.Fatalf("tunnel not up: %+v", n)
+	}
+}

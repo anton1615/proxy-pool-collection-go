@@ -454,6 +454,11 @@ func (s *Server) Run() error {
 		s.mu.Unlock()
 		if _, err := s.ensureNode(uid, nil); err != "" {
 			logf("restore %s: %s", uid, err)
+			if _, err2 := s.reprovision(uid); err2 != "" {
+				logf("restore %s: retry failed (%s)", uid, err2)
+			} else {
+				logf("restore %s: ok on another server", uid)
+			}
 		} else {
 			logf("restore %s: ok", uid)
 		}

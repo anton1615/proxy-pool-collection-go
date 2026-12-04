@@ -78,6 +78,9 @@ func (s *Server) provision(uid string, meta *NodeMeta, node Node, batch []string
 			return m, ""
 		}
 		errText := tun.Err()
+		if errText == "" {
+			errText = "tunnel failed"
+		}
 		if errText == "AUTH_FAILED" {
 			s.mu.Lock()
 			bad := true
@@ -258,13 +261,64 @@ func (s *Server) ensureNode(uid string, node *Node) (*NodeMeta, string) {
 	s.mu.Unlock()
 	m, err := s.provision(uid, meta, *node, batch, slot)
 	if err != "" {
+		// Keep the reservation: the uid and its public port survive a server
+		// that will not connect, so a retry lands on the same port. Only the
+		// slot records go, because no device was created.
 		s.mu.Lock()
-		delete(s.st.Nodes, uid)
-		s.saveLocked()
+		if m := s.st.Nodes[uid]; m != nil {
+			m.Slots = map[string]SlotMeta{}
+			s.saveLocked()
+		}
 		s.mu.Unlock()
 		return nil, err
 	}
 	return m, ""
+}
+
+// reprovision brings a down node back without losing its public port. With no
+// tunnel left the recorded server has just failed, so another free one goes
+// first; a dead tunnel retries its own server before moving.
+func (s *Server) reprovision(uid string) (*NodeMeta, string) {
+	s.mu.Lock()
+	meta := s.st.Nodes[uid]
+	if meta == nil {
+		s.mu.Unlock()
+		return nil, "no such node"
+	}
+	live := s.nodes[uid] != nil
+	batch := append([]string{meta.Cred}, meta.Batch...)
+	stored := Node{IP: meta.NodeIP, Hostname: meta.Node, Country: meta.Country}
+	s.mu.Unlock()
+	seen := map[string]bool{}
+	acc := make([]string, 0, len(batch))
+	for _, l := range batch {
+		if l != "" && !seen[l] {
+			seen[l] = true
+			acc = append(acc, l)
+		}
+	}
+	if len(acc) == 0 {
+		return nil, "account pool empty (wait for register to push accounts)"
+	}
+	try := func(n Node) (*NodeMeta, string) {
+		s.mu.Lock()
+		slot := s.allocSlotLocked()
+		s.mu.Unlock()
+		return s.provision(uid, meta, n, acc, slot)
+	}
+	if !live {
+		if fresh := s.pickNode(stored.Country); fresh != nil && *fresh != stored {
+			if m, err := try(*fresh); err == "" {
+				return m, ""
+			}
+		}
+	}
+	_, lastErr := try(stored)
+	if fresh := s.pickNode(stored.Country); fresh != nil && *fresh != stored {
+		logf("%s: %s on %s, moved to %s", uid, lastErr, stored.Hostname, fresh.Hostname)
+		return try(*fresh)
+	}
+	return nil, lastErr
 }
 
 func (s *Server) deleteNode(uid string) bool {
@@ -366,19 +420,8 @@ func (s *Server) superviseOnce() {
 	for _, sn := range snaps {
 		meta := sn.meta
 		if !sn.up {
-			node := Node{IP: meta.NodeIP, Hostname: meta.Node, Country: meta.Country}
-			s.mu.Lock()
-			slot := s.allocSlotLocked()
-			var batch []string
-			if meta.Cred != "" {
-				batch = []string{meta.Cred}
-			}
-			s.mu.Unlock()
-			if _, err := s.provision(sn.uid, &meta, node, batch, slot); err != "" {
-				logf("%s: reprovision failed (%s) → rotating account", sn.uid, err)
-				if _, err2 := s.rotateAccount(sn.uid, "tunnel dead"); err2 != "" {
-					logf("%s: rotate failed (%s)", sn.uid, err2)
-				}
+			if _, err := s.reprovision(sn.uid); err != "" {
+				logf("%s: reprovision failed (%s)", sn.uid, err)
 			} else {
 				logf("%s: tunnel re-provisioned", sn.uid)
 			}
