@@ -1,10 +1,14 @@
 package urnspeed
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -135,18 +139,29 @@ func (r *Runner) ProbeProvider(ctx context.Context, clientID string) (string, in
 		env = mergeEnv(env, map[string]string{"URN_PROXY": r.cfg.EgressProxy})
 	}
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	logPath := filepath.Join(r.cfg.LogDir, fmt.Sprintf("adapter-%d.log", port))
+	logOffset := fileSize(logPath)
 	proc, err := r.cfg.Spawn(SpawnSpec{
 		Exe:        r.cfg.Urnproxy,
 		Addr:       addr,
 		ProviderID: clientID,
 		Env:        env,
-		LogPath:    filepath.Join(r.cfg.LogDir, fmt.Sprintf("adapter-%d.log", port)),
+		LogPath:    logPath,
 	})
 	if err != nil {
 		r.cfg.Log(fmt.Sprintf("  %.16s: spawn failed: %v", clientID, err))
 		return "spawn-error", 0
 	}
-	defer proc.Kill()
+	defer func() {
+		proc.Kill()
+		// Each spawn registers a URnetwork client; free networks cap at 100.
+		// Remove it so the pool never fills up (urn-speed.py leaked one per test).
+		if spawnClientID := lastClientID(adapterTail(logPath, logOffset)); spawnClientID != "" {
+			if err := r.removeClient(jwt, spawnClientID); err != nil {
+				r.cfg.Log(fmt.Sprintf("  %.16s: remove client failed: %v", clientID, err))
+			}
+		}
+	}()
 
 	deadline := r.cfg.Now().Add(r.cfg.ReadyTimeout)
 	ready := false
@@ -343,6 +358,76 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	case <-t.C:
 		return true
 	}
+}
+
+// clientIDMarker is urnproxy's line after /network/auth-client succeeds.
+const clientIDMarker = "my clientID: "
+
+func fileSize(path string) int64 {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	return fi.Size()
+}
+
+// adapterTail reads only the log bytes written since offset, so a client id
+// left by an earlier probe on the same port is never reused.
+func adapterTail(path string, offset int64) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return ""
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 256<<10))
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// lastClientID returns the last client id urnproxy logged, or "".
+func lastClientID(log string) string {
+	id := ""
+	for {
+		i := strings.Index(log, clientIDMarker)
+		if i < 0 {
+			return id
+		}
+		log = log[i+len(clientIDMarker):]
+		if fields := strings.Fields(log); len(fields) > 0 {
+			id = fields[0]
+		}
+	}
+}
+
+// removeClient releases the URnetwork client slot a finished probe held.
+func (r *Runner) removeClient(jwt, clientID string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	body, err := json.Marshal(map[string]string{"client_id": clientID})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		r.cfg.APIBase+"/network/remove-client", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+jwt)
+	resp, err := r.cfg.HTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("urnspeed: remove-client HTTP %s", resp.Status)
+	}
+	return nil
 }
 
 // mergeEnv overrides keys in base, keeping a single entry per key.
