@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/anton1615/proxy-pool-collection-go/internal/adguard"
 	"github.com/anton1615/proxy-pool-collection-go/internal/foxy"
 	"github.com/anton1615/proxy-pool-collection-go/internal/foxyclient"
 	"github.com/anton1615/proxy-pool-collection-go/internal/genprovider"
@@ -56,6 +57,8 @@ func main() {
 		runUrnSpeed(os.Args[2:])
 	case "ws":
 		runWS(os.Args[2:])
+	case "adguard":
+		runAdguard(os.Args[2:])
 	case "foxy-backend":
 		os.Exit(foxyclient.Main(os.Args[2:]))
 	case "foxy-probe":
@@ -462,5 +465,31 @@ func envFloat(key string, def float64) float64 {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: ppc <command>")
-	fmt.Fprintln(os.Stderr, "commands: foxy, foxy-probe, foxy-backend, urn, urn-hub, urn-speed, rotate-urn, ws, register, gen-provider, vpngate-hub, vpngate-speed, webui, mock-foxy-backend, parity, mock-upstream [port], version")
+	fmt.Fprintln(os.Stderr, "commands: foxy, foxy-probe, foxy-backend, urn, urn-hub, urn-speed, rotate-urn, ws, adguard, register, gen-provider, vpngate-hub, vpngate-speed, webui, mock-foxy-backend, parity, mock-upstream [port], version")
+}
+
+func runAdguard(args []string) {
+	fs := flag.NewFlagSet("adguard", flag.ExitOnError)
+	opt := adguard.DefaultOptions()
+	state := fs.String("state", opt.StatePath, "state file (AG_STATE)")
+	ledger := fs.String("ledger", opt.Ledger, "account ledger (AG_LEDGER)")
+	nodes := fs.String("nodes", opt.NodeTable, "node table, address|sni per line (AG_NODES)")
+	bind := fs.String("bind", opt.BindHost, "client and API bind host (AG_BIND_HOST)")
+	public := fs.String("public", opt.PublicHost, "host named in the subscription (AG_PUBLIC_HOST)")
+	port := fs.Int("port", opt.APIPort, "API port (AG_API_PORT)")
+	base := fs.Int("port-base", opt.FrontBase, "first client port (AG_FRONT_BASE)")
+	ttl := fs.Duration("idle-ttl", opt.IdleTTL, "park an idle relay after this long; 0 disables (AG_IDLE_TTL)")
+	fs.Parse(args)
+	opt.StatePath, opt.Ledger, opt.NodeTable = *state, *ledger, *nodes
+	opt.BindHost, opt.PublicHost, opt.APIPort, opt.FrontBase = *bind, *public, *port, *base
+	opt.IdleTTL = *ttl
+	if !lazyStart("adguard") {
+		opt.IdleTTL = 0
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := adguard.New(opt).Run(ctx); err != nil {
+		fmt.Fprintln(os.Stderr, "adguard:", err)
+		os.Exit(1)
+	}
 }

@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AdGuard pool</title>
+<style>
+:root{--bg:#0f1115;--fg:#e8eaf0;--muted:#8b93a7;--line:#232838;--card:#161a24;
+      --ok:#3ecf8e;--warn:#e8b64c;--err:#e5544b;--accent:#4da3ff}
+@media (prefers-color-scheme:light){
+  :root{--bg:#f5f6fa;--fg:#161a22;--muted:#5d6577;--line:#e1e4ec;--card:#fff;--accent:#1f6feb}}
+*{box-sizing:border-box}
+body{margin:0;padding:24px;background:var(--bg);color:var(--fg);
+     font:14px/1.55 system-ui,-apple-system,"Segoe UI","Noto Sans TC",sans-serif}
+h1{margin:0 0 4px;font-size:18px}
+.sub{color:var(--muted);font-size:12px;margin-bottom:18px}
+#chips{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:18px}
+.chip{border:1px solid var(--line);border-radius:8px;padding:5px 11px;font-size:12px;
+      background:var(--card);color:var(--muted)}
+.chip b{color:var(--fg)}
+#list{display:grid;gap:12px;grid-template-columns:repeat(auto-fill,minmax(300px,1fr))}
+.card{border:1px solid var(--line);border-radius:11px;background:var(--card);padding:14px}
+.card h2{margin:0 0 10px;font-size:15px;display:flex;align-items:center;gap:8px}
+.row{display:flex;justify-content:space-between;gap:10px;font-size:13px;color:var(--muted);
+     padding:2px 0}
+.row span:last-child{color:var(--fg);text-align:right;word-break:break-all}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--muted);flex:0 0 8px}
+.ok .dot{background:var(--ok)}.warn .dot{background:var(--warn)}.err .dot{background:var(--err)}
+.ok .state{color:var(--ok)}.warn .state{color:var(--warn)}.err .state{color:var(--err)}
+.empty{border:1px dashed var(--line);border-radius:11px;padding:26px;text-align:center;
+       color:var(--muted)}
+button{font:inherit;border:1px solid var(--line);border-radius:8px;background:transparent;
+       color:var(--fg);padding:6px 14px;cursor:pointer}
+button:hover{border-color:var(--accent);color:var(--accent)}
+footer{margin-top:22px;color:var(--muted);font-size:11px}
+</style>
+</head>
+<body>
+<h1>AdGuard 出口池</h1>
+<div class="sub">一個 port 一顆帳號 · 額度到 92% 自動換號 · port 不變</div>
+<div id="chips"></div>
+<div id="list"></div>
+<footer id="foot"></footer>
+<script>
+const BASE = location.pathname;
+const list = document.getElementById("list");
+const chips = document.getElementById("chips");
+
+function chip(label, value) {
+  const el = document.createElement("div");
+  el.className = "chip";
+  el.textContent = label + " ";
+  const b = document.createElement("b");
+  b.textContent = value;
+  el.appendChild(b);
+  return el;
+}
+
+function row(label, value) {
+  const el = document.createElement("div");
+  el.className = "row";
+  const a = document.createElement("span");
+  a.textContent = label;
+  const b = document.createElement("span");
+  b.textContent = value;
+  el.append(a, b);
+  return el;
+}
+
+async function rotate(uid) {
+  const r = await fetch(BASE + "rotate?uid=" + encodeURIComponent(uid));
+  if (r.ok) render();
+}
+
+function card(uid, c) {
+  const el = document.createElement("div");
+  el.className = "card " + c.state;
+  const h = document.createElement("h2");
+  const dot = document.createElement("i");
+  dot.className = "dot";
+  const name = document.createElement("span");
+  name.textContent = uid;
+  const state = document.createElement("span");
+  state.className = "state";
+  state.style.marginLeft = "auto";
+  state.textContent = c.state_label;
+  h.append(dot, name, state);
+  el.appendChild(h);
+  el.appendChild(row("port", c.port));
+  el.appendChild(row("帳號", c.account || "—"));
+  el.appendChild(row("額度已用 / 上限", c.used_gb + " / " + c.cap_gb + " GB"));
+  el.appendChild(row("剩餘", c.left_gb + " GB"));
+  el.appendChild(row("節點", c.node || "—"));
+  if (c.previous) el.appendChild(row("上一個帳號", c.previous));
+  const btn = document.createElement("button");
+  btn.textContent = "換節點";
+  btn.addEventListener("click", () => rotate(uid));
+  el.appendChild(btn);
+  return el;
+}
+
+async function render() {
+  let data;
+  try {
+    const r = await fetch(BASE + "status", {cache: "no-store"});
+    data = await r.json();
+  } catch (e) {
+    list.textContent = "";
+    const box = document.createElement("div");
+    box.className = "empty";
+    box.textContent = "池沒有回應。";
+    list.appendChild(box);
+    return;
+  }
+  chips.textContent = "";
+  chips.append(
+    chip("帳號", data.accounts.total),
+    chip("已分配", data.accounts.bound),
+    chip("空閒", data.accounts.free),
+    chip("額度用盡", data.accounts.exhausted),
+    chip("失效", data.accounts.dead),
+    chip("節點", data.nodes.length));
+  list.textContent = "";
+  const uids = Object.keys(data.clients || {});
+  if (!uids.length) {
+    const box = document.createElement("div");
+    box.className = "empty";
+    box.textContent = "尚無節點：先 GET /register?uid=<名字>。";
+    list.appendChild(box);
+  } else {
+    uids.sort().forEach(uid => list.appendChild(card(uid, data.clients[uid])));
+  }
+  document.getElementById("foot").textContent =
+    "更新 " + new Date().toLocaleTimeString() + " · " + data.ledger;
+}
+
+render();
+setInterval(render, 5000);
+</script>
+</body>
+</html>

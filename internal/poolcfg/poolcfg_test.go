@@ -21,7 +21,7 @@ func TestLazyStart(t *testing.T) {
 		t.Fatalf("missing file: on=%v err=%v, want true nil", on, err)
 	}
 	write(t, `{"lazy_start": {"ws": false}}`)
-	for pool, want := range map[string]bool{"foxy": true, "urn": true, "ws": false} {
+	for pool, want := range map[string]bool{"foxy": true, "urn": true, "ws": false, "adguard": true} {
 		if on, err := LazyStart(pool); err != nil || on != want {
 			t.Errorf("%s: on=%v err=%v, want %v nil", pool, on, err, want)
 		}
