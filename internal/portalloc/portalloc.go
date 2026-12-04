@@ -1,18 +1,21 @@
-// Package portalloc hands out stable public ports from a persisted counter and
-// loopback ports that are free right now.
+// Package portalloc hands out ports from a persisted counter, skipping the ones
+// that are not free right now.
 package portalloc
 
 import (
 	"fmt"
 	"net"
+
+	sqlstore "github.com/anton1615/proxy-pool-collection-go/internal/store"
 )
 
-// Counter is the persisted monotonic counter (sqlite meta row).
+// Counter is the persisted band-wrapped counter (sqlite meta row).
 type Counter interface {
 	NextPort(key string, base int) (int, error)
 }
 
-// Allocator skips busy ports after taking a number from the counter.
+// Allocator skips busy ports after taking a number from the counter. A band can
+// open with a run of long-lived listeners, so the default walks a whole band.
 type Allocator struct {
 	Counter  Counter
 	MaxSkips int
@@ -26,7 +29,7 @@ func (a *Allocator) Allocate(key string, base int) (int, error) {
 	}
 	max := a.MaxSkips
 	if max <= 0 {
-		max = 20
+		max = sqlstore.PortBand
 	}
 	free := a.Free
 	if free == nil {

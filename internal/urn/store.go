@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/anton1615/proxy-pool-collection-go/internal/portalloc"
 	sqlstore "github.com/anton1615/proxy-pool-collection-go/internal/store"
 )
 
@@ -61,7 +62,8 @@ type jwtRecord struct {
 // urnStore wraps the shared single-writer sqlite actor. Every method runs on
 // the actor goroutine, so callers never see the handle.
 type urnStore struct {
-	db *sqlstore.DB
+	db    *sqlstore.DB
+	ports *portalloc.Allocator
 }
 
 func openStore(path string) (*urnStore, error) {
@@ -69,13 +71,13 @@ func openStore(path string) (*urnStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &urnStore{db: db}, nil
+	return &urnStore{db: db, ports: &portalloc.Allocator{Counter: db}}, nil
 }
 
 func (s *urnStore) Close() error { return s.db.Close() }
 
 func (s *urnStore) nextPort(key string, base int) (int, error) {
-	return s.db.NextPort(key, base)
+	return s.ports.Allocate(key, base)
 }
 
 func (s *urnStore) accounts() ([]Account, error) {

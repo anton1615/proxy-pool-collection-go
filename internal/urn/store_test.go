@@ -158,6 +158,7 @@ func TestReadsPythonWrittenDatabase(t *testing.T) {
 		insts[0].CreatedAt != 1000.5 || insts[0].RotatedAt != 1001.25 {
 		t.Fatalf("instance read: %+v", insts)
 	}
+	st.ports.Free = func(int) bool { return true } // the test host may hold 21002
 	if port, err := st.nextPort("public_port", 21000); err != nil || port != 21002 {
 		t.Fatalf("nextPort = %d, %v", port, err)
 	}

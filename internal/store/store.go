@@ -88,9 +88,22 @@ func (d *DB) Do(fn func(*sql.DB) error) error {
 	return <-resp
 }
 
+// PortBand is how many ports one counter owns: [base, base+PortBand).
+const PortBand = 1000
+
 // NextPort returns the persisted counter for key and advances it. The base is
-// used only when the key has no row, exactly like the Python stores.
+// used only when the key has no row, exactly like the Python stores. The counter
+// stays in its band: it wraps at the end, and a stored value outside the band
+// re-enters at base. Unbounded counters of two pools met on the same ports, and
+// every spawn there died on "address already in use".
 func (d *DB) NextPort(key string, base int) (int, error) {
+	if base <= 0 || base > 65535 {
+		return 0, fmt.Errorf("port base %d out of range", base)
+	}
+	high := base + PortBand
+	if high > 65536 {
+		high = 65536
+	}
 	var out int
 	err := d.Do(func(db *sql.DB) error {
 		var raw string
@@ -104,9 +117,16 @@ func (d *DB) NextPort(key string, base int) (int, error) {
 		case err != sql.ErrNoRows:
 			return err
 		}
+		if next < base || next >= high {
+			next = base
+		}
+		advance := next + 1
+		if advance == high {
+			advance = base
+		}
 		if _, err := db.Exec(
 			"INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-			key, fmt.Sprintf("%d", next+1)); err != nil {
+			key, fmt.Sprintf("%d", advance)); err != nil {
 			return err
 		}
 		out = next

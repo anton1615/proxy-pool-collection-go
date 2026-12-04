@@ -25,3 +25,17 @@ func TestAllocateSkipsBusy(t *testing.T) {
 		t.Fatalf("port=%d calls=%d", port, c.calls)
 	}
 }
+
+// A band can open with the listeners a restart creates back to back; the
+// default must walk past all of them.
+func TestAllocateDefaultSkipsLongBusyRun(t *testing.T) {
+	c := &fakeCounter{next: 30000}
+	a := &Allocator{Counter: c, Free: func(p int) bool { return p >= 30025 }}
+	port, err := a.Allocate("internal_port", 30000)
+	if err != nil {
+		t.Fatalf("allocate: %v", err)
+	}
+	if port != 30025 || c.calls != 26 {
+		t.Fatalf("port=%d calls=%d", port, c.calls)
+	}
+}

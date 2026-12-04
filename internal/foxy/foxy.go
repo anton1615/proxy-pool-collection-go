@@ -24,6 +24,7 @@ import (
 	"github.com/anton1615/proxy-pool-collection-go/internal/foxyclient"
 	"github.com/anton1615/proxy-pool-collection-go/internal/front"
 	"github.com/anton1615/proxy-pool-collection-go/internal/jsonw"
+	"github.com/anton1615/proxy-pool-collection-go/internal/portalloc"
 	"github.com/anton1615/proxy-pool-collection-go/internal/store"
 	"github.com/anton1615/proxy-pool-collection-go/internal/supervise"
 )
@@ -111,6 +112,7 @@ type Pool struct {
 	opt    Options
 	client *foxyclient.Client
 	db     *store.DB
+	ports  *portalloc.Allocator
 	events *eventlog.Log
 
 	mu       sync.Mutex
@@ -176,8 +178,9 @@ func New(opt Options) (*Pool, error) {
 	if opt.Probe == nil {
 		opt.Probe = nil // production probe is bound after client construction
 	}
-	p := &Pool{opt: opt, db: db, events: events, inst: map[string]*Instance{},
-		backoff: map[string]int{}, closed: make(chan struct{}), healAt: map[string]time.Time{}}
+	p := &Pool{opt: opt, db: db, ports: &portalloc.Allocator{Counter: db}, events: events,
+		inst: map[string]*Instance{}, backoff: map[string]int{}, closed: make(chan struct{}),
+		healAt: map[string]time.Time{}}
 	p.client = foxyclient.New()
 	if p.opt.Guardian != "" {
 		p.client.Guardian = p.opt.Guardian
@@ -902,7 +905,7 @@ func (p *Pool) putStored(in *Instance) error {
 }
 
 func (p *Pool) nextPortLocked(key string, base int) int {
-	port, err := p.db.NextPort(key, base)
+	port, err := p.ports.Allocate(key, base)
 	if err != nil {
 		return base
 	}

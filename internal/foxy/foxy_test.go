@@ -111,16 +111,15 @@ func TestRegisterPersistsAndReuses(t *testing.T) {
 	}
 }
 
-// A front that cannot bind must fail the register: another process owns the
-// port, and handing it out would send the client's traffic there (seen on the
-// live host, where WARP mihomo held the port).
-func TestRegisterFailsWhenFrontPortTaken(t *testing.T) {
-	p := newTestPool(t)
+// holdPublicBase makes the pool's public base a port another process owns and
+// seeds the accounts a register needs.
+func holdPublicBase(t *testing.T, p *Pool) int {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	t.Cleanup(func() { ln.Close() })
 	p.opt.PublicBase = ln.Addr().(*net.TCPAddr).Port
 	for _, a := range []Account{{Token: "t1", QuotaLeft: 10}, {Token: "t2", QuotaLeft: 10},
 		{Token: "t3", QuotaLeft: 10}, {Token: "t4", QuotaLeft: 10}, {Token: "t5", QuotaLeft: 10}} {
@@ -130,9 +129,19 @@ func TestRegisterFailsWhenFrontPortTaken(t *testing.T) {
 			return err
 		})
 	}
+	return p.opt.PublicBase
+}
+
+// A front that cannot bind must fail the register: another process owns the
+// port, and handing it out would send the client's traffic there (seen on the
+// live host, where WARP mihomo held the port).
+func TestRegisterFailsWhenFrontPortTaken(t *testing.T) {
+	p := newTestPool(t)
+	held := holdPublicBase(t, p)
+	p.ports.MaxSkips = 1 // one candidate, so the allocator cannot step around the holder
 	rec := httptest.NewRecorder()
 	p.route(rec, httptest.NewRequest("GET", "/register?uid=u9", nil))
-	want := fmt.Sprintf("public port %d unavailable", p.opt.PublicBase)
+	want := fmt.Sprintf("public port %d unavailable", held)
 	if rec.Code != 500 || !contains(rec.Body.String(), want) {
 		t.Fatalf("code=%d body=%q", rec.Code, rec.Body.String())
 	}
@@ -147,6 +156,19 @@ func TestRegisterFailsWhenFrontPortTaken(t *testing.T) {
 	}
 	if free != 5 {
 		t.Fatalf("free accounts after failed register = %d, want 5", free)
+	}
+}
+
+// With room to step aside the register takes the next free port, so the
+// client's traffic never lands on the process that holds the counter's port.
+func TestRegisterSkipsTakenFrontPort(t *testing.T) {
+	p := newTestPool(t)
+	held := holdPublicBase(t, p)
+	rec := httptest.NewRecorder()
+	p.route(rec, httptest.NewRequest("GET", "/register?uid=u9", nil))
+	in := p.storedInstance("u9")
+	if rec.Code != 200 || in == nil || in.PublicPort == held {
+		t.Fatalf("code=%d stored=%+v held=%d", rec.Code, in, held)
 	}
 }
 
