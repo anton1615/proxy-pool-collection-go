@@ -77,6 +77,18 @@ while :; do /usr/local/bin/ppc urn-hub --dir /srv/urn; sleep 1800; done
 The pools and the speed daemons run without a loop. `ppc foxy` and `ppc urn`
 start one backend process per client uid and restart a backend that exits.
 
+A pool parks a backend that saw no client for a while (`--idle-ttl`: 20 min
+for `urn` and `ws`, 1 h for `foxy`; `0` disables) and restarts it on the next
+connection. Each pool can be switched off in the one config file the pools
+share, named by `PPC_POOLS_CONFIG` (default `/etc/ppc/pools.json`). A missing
+file or key leaves the pool on; a malformed file stops the role:
+
+```json
+{"lazy_start": {"foxy": true, "urn": true, "ws": false}}
+```
+
+The file is read at start, so a change applies on the role's next restart.
+
 ## Layout
 
 ```

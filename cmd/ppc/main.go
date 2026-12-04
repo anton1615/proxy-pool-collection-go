@@ -21,6 +21,7 @@ import (
 	"github.com/anton1615/proxy-pool-collection-go/internal/mockfoxy"
 	"github.com/anton1615/proxy-pool-collection-go/internal/mockup"
 	"github.com/anton1615/proxy-pool-collection-go/internal/parity"
+	"github.com/anton1615/proxy-pool-collection-go/internal/poolcfg"
 	"github.com/anton1615/proxy-pool-collection-go/internal/register"
 	"github.com/anton1615/proxy-pool-collection-go/internal/urn"
 	"github.com/anton1615/proxy-pool-collection-go/internal/urnhub"
@@ -116,6 +117,9 @@ func runFoxy(args []string) {
 	fs.IntVar(&opt.InternalBase, "internal-port-base", 30000, "first backend port")
 	fs.StringVar(&opt.AuthDir, "auth-dir", "", "FxA credentials directory")
 	fs.Parse(args)
+	if !lazyStart("foxy") {
+		opt.IdleTTL = 0
+	}
 	if opt.BindHost == "" {
 		opt.BindHost = foxy.DetectBindHost()
 		if opt.BindHost == "" {
@@ -217,6 +221,9 @@ func runURN(args []string) {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "urn:", err)
 		os.Exit(2)
+	}
+	if !lazyStart("urn") {
+		opt.IdleTTL = 0
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -340,6 +347,9 @@ func runWS(args []string) {
 	}
 	opt.SlotOffset = *slotOffset
 	opt.TunBase = *tunBase
+	if !lazyStart("ws") {
+		opt.IdleTTL = 0
+	}
 	srv, err := ws.New(opt)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "ws:", err)
@@ -420,6 +430,20 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// lazyStart is the pool's lazy start switch; a config the role cannot read
+// stops it here.
+func lazyStart(pool string) bool {
+	on, err := poolcfg.LazyStart(pool)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, pool+":", err)
+		os.Exit(2)
+	}
+	if !on {
+		fmt.Fprintf(os.Stderr, "%s: lazy start off (%s)\n", pool, poolcfg.Path())
+	}
+	return on
 }
 
 func envInt(key string, def int) int {
