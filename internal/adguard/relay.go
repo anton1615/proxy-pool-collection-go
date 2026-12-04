@@ -71,11 +71,13 @@ func (r *Relay) touch() { r.lastSeen.Store(time.Now().UnixNano()) }
 // start runs the accept loop; the parker calls it again to wake a parked relay.
 func (r *Relay) start() {
 	done := make(chan struct{})
+	// lastSeen is refreshed under the lock park() checks it with: a relay
+	// just woken cannot be parked again before its accept loop has started.
 	r.mu.Lock()
 	r.parked = false
 	r.loopDone = done
+	r.lastSeen.Store(time.Now().UnixNano())
 	r.mu.Unlock()
-	r.touch()
 	go r.acceptLoop(done)
 }
 

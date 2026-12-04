@@ -433,16 +433,17 @@ func TestStateFileRoundTrips(t *testing.T) {
 // ---------------------------------------------------------------- relay
 
 func TestRelaySpeaksSocks5AndConnect(t *testing.T) {
-	n1, n2 := newFakeNode(t, nil), newFakeNode(t, nil)
+	// Both ledger nodes lead to one fake node: its log is then in request order.
+	n := newFakeNode(t, nil)
 	p := testPool(t, setup{
 		rows:  []string{row("one@x.io", "u1", 4, "node-a"), row("two@x.io", "u2", 4, "node-b")},
-		route: map[string]string{"node-a": n1.addr, "node-b": n2.addr}})
+		route: map[string]string{"node-a": n.addr, "node-b": n.addr}})
 	port := register(t, p, "alpha")
 	code, got := socksCall(t, port, "example.com:443", []byte("ping"))
 	if code != 0 || string(got) != "ping" {
 		t.Fatalf("socks: code %d echo %q", code, got)
 	}
-	seen := append(n1.lines(), n2.lines()...)
+	seen := n.lines()
 	if len(seen) != 1 || seen[0] != "u1|"+front+"|example.com:443" {
 		t.Fatalf("node saw %q", seen)
 	}
@@ -472,7 +473,7 @@ func TestRelaySpeaksSocks5AndConnect(t *testing.T) {
 	if _, err := io.ReadFull(br, echo); err != nil || string(echo) != "hello" {
 		t.Fatalf("connect echo %q err %v", echo, err)
 	}
-	seen = append(n1.lines(), n2.lines()...)
+	seen = n.lines()
 	if len(seen) != 2 || seen[1] != "u2|"+front+"|example.org:8443" {
 		t.Fatalf("node saw %q", seen)
 	}
@@ -622,6 +623,12 @@ func TestRestoreRebindsAndLetsGoneAccountsGo(t *testing.T) {
 	}
 }
 
+func connsOf(rel *Relay) int {
+	rel.mu.Lock()
+	defer rel.mu.Unlock()
+	return len(rel.conns)
+}
+
 func TestIdleRelayParksAndWakes(t *testing.T) {
 	n := newFakeNode(t, nil)
 	p := testPool(t, setup{
@@ -635,6 +642,11 @@ func TestIdleRelayParksAndWakes(t *testing.T) {
 	if isParked(t, p, "a") {
 		t.Fatal("parked before the idle TTL passed")
 	}
+	// One request first: the accept loop is in Accept now, not on its way there.
+	if code, _ := socksCall(t, port, "example.com:443", []byte("ping")); code != 0 {
+		t.Fatalf("request before parking: code %d", code)
+	}
+	waitFor(t, "the first tunnel to close", func() bool { return connsOf(rel) == 0 })
 	rel.lastSeen.Store(time.Now().Add(-time.Hour).UnixNano())
 	p.parkIdle()
 	if !isParked(t, p, "a") {
@@ -651,17 +663,14 @@ func TestIdleRelayParksAndWakes(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("second request: code %d", code)
 	}
+	waitFor(t, "the tunnel to be registered", func() bool { return connsOf(rel) == 1 })
 	rel.lastSeen.Store(time.Now().Add(-time.Hour).UnixNano())
 	p.parkIdle()
 	if isParked(t, p, "a") {
 		t.Fatal("relay parked with a live connection")
 	}
 	c.Close()
-	waitFor(t, "the tunnel to close", func() bool {
-		rel.mu.Lock()
-		defer rel.mu.Unlock()
-		return len(rel.conns) == 0
-	})
+	waitFor(t, "the tunnel to close", func() bool { return connsOf(rel) == 0 })
 	rel.lastSeen.Store(time.Now().Add(-time.Hour).UnixNano())
 	p.parkIdle()
 	if !isParked(t, p, "a") {
